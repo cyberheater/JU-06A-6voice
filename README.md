@@ -91,5 +91,10 @@ words. What this project used from it:
 
 Thank you to its author.
 
+## License
+
+MIT - see [LICENSE](LICENSE). It covers this repository's own code and notes only; Roland's firmware is not part
+of it and is not distributed here.
+
 JUNO-60, JUNO-106, JU-06A and Boutique are trademarks of Roland Corporation. This project is not affiliated with
 Roland.
