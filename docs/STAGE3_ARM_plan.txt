@@ -1,0 +1,265 @@
+6-VOICE JU-06A - STAGE 3, ARM SIDE: how voices reach the DSP, the allocator, and the plan   (26 Nov 2026)
+=====================================================================================================
+Method: static disassembly (capstone) + running Roland's own ARM code in unicorn (stage3_arm/emu.py), on the stock
+Appli (boutique_sys_102/decoded, identical ARM code to rebuild/dco2x_4voice - only DSP data differs there).
+Nothing was built or flashed. Repo clone: HEAD 83ead8f (one commit after c92de85, licence change only).
+Addresses: flash image 0x6000xxxx; ITCM code runs at 0x0100xxxx = image 0x600BF50C + (addr - 0x01000300).
+
+-----------------------------------------------------------------------------------------------------
+A. HOW A NOTE GETS TO THE DSP  [run in the emulator, every write recorded]
+-----------------------------------------------------------------------------------------------------
+  key assigner (midi\key_asgn.cpp, object 0x600C45B4)
+     -> parameter database: write param 0x113+v "CTRL NOTE v+1", 0x11B+v "CTRL GATE v+1", 0x123+v "MUTE v+1"
+        (helper 0x60004C4C(obj, 2, id, value); the DB already defines CTRL NOTE/GATE/MUTE 1..8 -> 8 voice slots)
+     -> DB change notification -> synth object (global 0x60108990, vtable 0x6008A5CC), method vt[13] 0x60020610
+        (obj, id, 1, value) - one big switch on the parameter id
+     -> per-voice sub-object of the current model (model = obj+0xD4, from param 0x6B CURRENT MODEL; 0 = JUNO-60)
+     -> ESC2 driver (ITCM):  A-window 0x40101000 + idx*4 (core0) / +0x400 (core1)  = DSP words A000-A0FF
+                              C-window 0x4014C000 / 0x4016C000 + idx*16, value at +4 = parameter words C000-C0FF
+                              program port 0x40100900/904 = immediates inside programs (chorus/delay only)
+  Nothing per-voice is written periodically: vt[11]/vt[12] are empty, envelopes/LFO run on the DSP. Every per-voice
+  DSP write comes from vt[13] (parameter change), vt[4] (init constants) or vt[10] (resend all).
+
+  Synth object (constructor 0x6004B4D4, called from static init 0x6001D0C4): fixed arrays of 4 sub-object pointers
+    JUNO-60 (model 0):  +0x64 ctrl (note, gate, porta, assign/detune)   class ctor 0x600266F8
+                        +0x74 env (ADSR)                                  0x6002694C
+                        +0x90 dco (range, PWM, waves, bend, mod)          0x60026F70
+                        +0xA0 vca/hpf (mode, level, HPF, velocity)        0x60027688
+                        +0xB0 vcf (cutoff, reso, env, LFO, key follow)    0x600278CC
+                        shared: +0x84 LFO, +0xC0 chorus, +0xC4 delay, +0x30 expression
+    JUNO-106 (model 1): +0x04, +0x14, +0x34, +0x44, +0x54 (4 each), +0x24/+0x28, +0x2C, +0x88, +0x8C
+  Each class ctor has a switch on the voice index 0..3 that picks core (0,0,1,1) and the DSP addresses:
+  A-window words through 24-byte descriptors {kind, group, idx, off, n, ref} in 0x6005E000-0x60061FFF,
+  C-window words as plain indices. Full dump: stage3_arm/classes_m0.txt.
+
+-----------------------------------------------------------------------------------------------------
+B. JUNO-60 PER-VOICE DSP INTERFACE  (stage3_arm/voicemap_m0.txt; matches the DSP reads in lift_c0.c/lift_c1.c)
+-----------------------------------------------------------------------------------------------------
+  voice   core  A words (pitch, gate, porta x2, range, -, PWM src x3, env pol, A08C)   C words      DCO param
+  1       0     A080-A089, A08C                                                         C038-C05B    C0B8
+  2       0     A0C0-A0C9, A0CC                                                         C078-C09B    C0B9
+  3       1     A080-A089, A08C                                                         C031-C054    C0B1
+  4       1     A0A0-A0A9, A0AC                                                         C071-C094    C0B2
+  Free and host-visible (nothing in any JUNO-60 program reads them):
+    core0: A0A0-A0AC, C0BA, C0C0-C0E3       core1: A0C0-A0CC, C0B3, C0C0-C0E3
+  Proposed:  voice 5 = core0  A0A0.., C0C0.. (= voice 2 +0x48), DCO C0BA
+             voice 6 = core1  A0C0.., C0C0.. (= voice 4 +0x4F), DCO C0B3
+  (The DSP relocation of stage 3 item 1 must use exactly these addresses.) A1xx words (a101-a112) are DSP-internal,
+  not reachable from the ARM window; only A000-A0FF and C000-C0FF are.
+
+-----------------------------------------------------------------------------------------------------
+C. PROOF OF CONCEPT FOR VOICES 5-6 ON THE ARM  [emulator only: stage3_arm/shadow_poc.py, _out.txt]
+-----------------------------------------------------------------------------------------------------
+  A second ("shadow") synth object O2 = copy of the real one, whose JUNO-60 per-voice pointers point at 5 new
+  sub-objects per voice (copies of voice 2 / voice 4 with core, descriptors and C indices moved as in B).
+  Forward 0x117/0x118 -> 0x113/0x114 and 0x11F/0x120 -> 0x11B/0x11C to O2; forward the per-voice params (tune,
+  bend, mod, DCO, VCF, VCA, ENV, porta, assign) to both. Result, using Roland's unmodified handler code:
+    CTRL NOTE 5 = 64  -> c0 A0A0 = 4.333        CTRL GATE 5 = 90 -> c0 A0A1 = 1, c0 C0DF (velocity)
+    CTRL NOTE 6 = 67  -> c1 A0C0 = 4.583        CUTOFF -> C04E/C08E/C047/C087 + c0 C0D6 + c1 C0D6
+    vt[4] init on O2  -> c0 C0BA, c1 C0B3 (DCO params) and the voice constants at the new addresses
+  So no handler needs rewriting; only the new sub-objects and a small forwarding wrapper.
+  Found while doing it: ASSIGN MODE 3 (unison) writes a per-voice detune into C039/C079/C032/C072 indexed by
+  voice slot (0, -0.00059, -0.00026, +0.00033). O2's unused slots 2-3 must point at dummy objects (writing to a
+  spare word), not at voices 5-6 again, or the last write wins; voices 5-6 need detune values chosen by us.
+
+-----------------------------------------------------------------------------------------------------
+D. THE VOICE ALLOCATOR  (key_asgn.cpp 0x60004C4C-0x60006330, casgn_synth.cpp 0x60003CFC-0x600046FF)
+-----------------------------------------------------------------------------------------------------
+  Object 0x600C45B4 (size >= 0x668): +1 last note, +2 last velocity, +3 rotating next voice, +5 flag,
+    +6 voice count (byte, set by 0x600056F8 / 0x60004ED2, but most loops ignore it),
+    4-entry arrays at +0x08 (note per voice), +0x218, +0x428 - each followed directly by 128-entry key tables
+    (+0x18, +0x228, +0x448), so none of them can grow in place. Voice masks are bytes, 0xF = all four.
+  Modes (ASSIGN MODE, casgn 0x60004200): 0/1 poly (count 4; note handler 0x60005EEA, or 0x60006070 when PORTA SW
+    is on), 2 -> 0x60004ED6 + handler 0x6000517C, 3 (unison, count 4) -> 0x60004ED2 + handler 0x600054C0.
+    Also: CHAIN MODE (param 0x15 -> 0x60006284; MIDI forwarding of extra notes via 0x60004DC6), hold/all-off
+    loops in casgn (0x6000417C, 0x600041D6: gates 1-4 off).
+  Hard-coded 4-voice sites: cmp #4 x38, movs #4 x17, "and #3" (mod 4) x6, 4-slot unrolled checks x9,
+    0xF masks x28, plus reverse loops from 3 - about 100 places in ~6 KB of code.
+  The allocator runs standalone in the emulator (stage3_arm/ka_emu.py): note on/off sequences produce the exact
+  GATE/NOTE/MUTE parameter writes (ka_emu_out.txt) -> a differential test bench is available.
+
+-----------------------------------------------------------------------------------------------------
+E. DSP PROGRAM LOADING ON MODEL CHANGE  (0x60020FB0)
+-----------------------------------------------------------------------------------------------------
+  Clears the 8 dynamic slots (0x60020DEC i=0..7), reads CURRENT MODEL, then queues single rows
+  (DSP addr, bytes, source) from the table at 0x600BF19C-0x600BF218: queue 0x60020D50 = core 0, 0x60020D5A = core 1.
+  JUNO-60 (model 0): core0 0x1000 pre, 0x1900/0x2C00 voices, 0x3F00/0x5700 DCOs, 0x4F00/0x6700 14-byte stubs,
+  0x1400 post; core1 0x0300 pre, 0x1200/0x2500 voices, 0x3800/0x5000 DCOs, 0x4800/0x6000 stubs, 0x0700 fx.
+  -> Voices 5-6 = 4 more rows (voice C + DCO C per core) queued here when model = 0, and empty-slot stub rows at the
+     same addresses when model = 1 (otherwise the JUNO-60 code would keep running in JUNO-106 mode, whose core 1 is
+     already at 1,496 - that would freeze the unit).
+
+-----------------------------------------------------------------------------------------------------
+F. WHERE NEW ARM CODE AND DATA CAN LIVE
+-----------------------------------------------------------------------------------------------------
+  XRAM is 16 MB: the heap runs from 0x60335778 (end of bss) to 0x61000000 (heap init 0x6000B248; the same start
+  is also returned by ITCM 0x01007E84). Plan: append our code/data to the Appli image at a fixed address above
+  0x60335778 and raise the heap start past it. The ~2.5 MB of zeros between the image end and the blob cost about
+  300 KB compressed (2 bytes per 18-byte match); the Appli section would end near flash 0x14B000, well inside the
+  update range (ends 0x2FFFFF). Hooks are then: vtable words (vt[4], vt[10], vt[13] at 0x6008A5DC/5F4/600), branch veneers at the
+  allocator entry points, and the model-load function. New objects can come from the heap (operator new 0x6004D744).
+
+-----------------------------------------------------------------------------------------------------
+G. THE PLAN  (each step ends in a check; nothing goes to the unit before its emulator check passes)
+-----------------------------------------------------------------------------------------------------
+  1. Toolchain: arm-none-eabi-gcc (Thumb-2, -mcpu=cortex-m4 -mthumb, no FPU use) building a blob linked at the
+     new address; an image patcher on top of bq_build.py; emu.py extended to run the patched image.
+  2. HW probe 1 - image extension only: append a dummy blob, move the heap start (both places), no hooks.
+     Expect: unit behaves exactly as now. Proves the loader takes a larger image and the heap move is safe.
+  3. HW probe 2 - first hook: model-load wrapper that, in JUNO-60 mode, adds one extra row: N no-ops at a fresh
+     core-1 address (e.g. 0x6100), N chosen to cross the measured budget (current 1,114 + ~470).
+     Expect voices to drop. Answers the open DSP question "does code at a new address run, and cost time?",
+     and tests the hook path. JUNO-106 mode must be untouched.
+  4. DSP side (stage 3 items 1-3): voice C + DCO C per core relocated to the addresses in B; post/mixer reads
+     voices 5-6. Check offline with dsplift (voice 5 output = voice 2 output for the same inputs).
+  5. ARM DSP-control layer: shadow object O2 + vt[4]/vt[10]/vt[13] wrappers, model-load rows + stubs for model 1.
+     Emulator check: for random parameter sequences, every voice-5/6 write = the voice-2/4 write moved by the map.
+  6. HW test 3 - voices 5-6 without a new allocator: debug build that copies NOTE/GATE of voice 1 to voice 5 and of
+     voice 3 to voice 6 (4-voice allocator untouched). Expect doubled voices (louder/chorused), panel edits audible
+     on all six, JUNO-106 unchanged. This proves DSP code + ARM control + load path together, and the budget.
+  7. Allocator: reimplement the key_asgn class in C with N voices (N = 6 in JUNO-60, 4 in JUNO-106), arrays in our
+     own RAM, outputs through the same 0x60004C4C parameter writes (ids 0x113+v / 0x11B+v / 0x123+v).
+     Differential test in the emulator against Roland's code at N = 4: thousands of random note/velocity/mode/
+     hold/porta/chain sequences must give identical write sequences. Then N = 6. Hook the entry points listed in D.
+  8. HW test 4 - six voices: poly 1/2, unison, porta, hold, arpeggio, chord memory, chain, MIDI, patch load,
+     model switching both ways repeatedly, power cycle.
+
+-----------------------------------------------------------------------------------------------------
+H. DECISIONS FOR YOU (needed by step 7, not before)
+-----------------------------------------------------------------------------------------------------
+  * Unison in JUNO-60 mode: stack all 6 (new detune values for voices 5-6) or keep 4?
+  * CHAIN MODE in JUNO-60 mode: forward from the 7th note (natural) or disable chain when 6-voice?
+  * Allocator approach: C rewrite with differential testing (recommended) vs patching ~100 sites in place.
+
+-----------------------------------------------------------------------------------------------------
+I. RISKS / OPEN
+-----------------------------------------------------------------------------------------------------
+  * Budget, core 1: 1,551 planned vs 1,559 proven good (8 instructions spare; 1,583 drops voices). Anything extra
+    on core 1 - e.g. moving voice 6's output to core 0 for the mixer - must be paid for (stage 2's pulse-reciprocal
+    hoist saves 4 per DCO). Know this number before step 6.
+  * DSP slot sequencing (how the DSP finds code at a new address) is unknown -> probe 2.
+  * Loader limits on image size, and anything else assuming 0x60335778 -> probe 1.
+  * MUTE 1-8 parameters: no DSP effect found; their consumer (if any) still to identify.
+  * The parameter-DB listener path to vt[13] was inferred from vt[10] (which calls vt[13] itself); to confirm when
+     the hooks run (step 5 emulator test with the DB notifier).
+
+Files: stage3_arm/  (set JU_APPLI=path to boutique_sys_102/decoded/Appli_0x60000000.bin; pip install unicorn capstone)
+  emu.py          emulator core (image + ITCM copies, bump allocator, DSP write log, address decoder)
+  sweep.py        full Thumb disassembly of flash + ITCM -> appli.asm / itcm.asm (regenerable)
+  tdis.py, rng.py small disassembly helpers
+  params.txt      all 1,162 parameters (id, name, range, group/category) from tables 0x600514F0 / 0x60056150
+  sweep_params.py, sweep_m0.txt, sweep_m1.txt   every parameter -> DSP words written (model 0 / model 1)
+  subuse.py       which synth sub-objects each parameter uses
+  voicemap.py, voicemap_m0.txt   JUNO-60 DSP word -> parameters/init paths that write it
+  classes.py, classes_m0.txt     per-voice sub-objects: core, descriptors, C indices
+  shadow_poc.py, shadow_poc_out.txt, assign_chk.py   voices 5-6 driven by a shadow object (section C)
+  ka_emu.py, ka_emu_out.txt      the allocator running in the emulator (section D)
+
+=====================================================================================================
+PROGRESS 26 Nov 2026 (evening) - decisions: chain mode = leave to Roland (4 voices), unison = stack all 6
+=====================================================================================================
+Done (emulator-verified, nothing flashed by me):
+  * Toolchain (stage3_arm/fw): blob in C linked at 0x60340000, copied at boot by a stub at 0x600CE380 just
+    before Roland's bss clear; heap start moved to 0x60380000. Loader has no size limit (decodes to [hdr+0x3C]).
+  * Probe 1 + probe 2 built (rebuild/six_probe1_ext, six_probe2_hook; rebuild/SIX_PROBES_TEST_PLAN.txt).
+    Found while building probe 2: the model loader's per-core row queues hold 8 rows and silently drop more
+    (ctor 0x60020F1C / 0x60020F26 "movs r1,#8"); probe 2 raises both to 12. Voices 5-6 need this too.
+    vt[2] (model load) is also what runs at boot (0x60020CB8 ends by calling it), so the hook covers boot.
+  * Voice 5-6 DSP control (blob/six_ctl.c): every parameter at min/mid/max writes exactly voice 2's / voice 4's
+    values to the voice 5 / voice 6 addresses (0 mismatches). Only intended differences: per-voice "analog"
+    values (Roland's per-slot tables 0x6005CD5C/0x6005CD8C) chosen for voices 5-6; unison detune
+    Roland 0,-10,-5,+5 + ours +10,-2 (table units). JUNO-106 mode: our code writes nothing.
+    Synth object is 0x1E4 bytes (not 0x1C4).
+  * Allocator (blob/ka6.c): port of key_asgn for N voices. At N = 4 it reproduces Roland's NOTE/GATE/MUTE write
+    sequence exactly: 26,448 random steps over poly, poly+porta, solo and unison (incl. porta-mode switches),
+    0 differences. Unison at 6: 1 note = 6 voices, 2 = 3+3, 3 = 2+2+2, then one voice per note.
+    Dispatch: JUNO-60 and chain off -> ka6 (6 voices); otherwise Roland's code. Mode switch = all gates off.
+    10 call sites in casgn redirected; casgn "all gates off" loops 4 -> 6.
+  * End to end (test_e2e.py): JUNO-60 uses voices 1-6 (DSP words incl. c0 A0A0/1, c1 A0C0/1); JUNO-106 and
+    JUNO-60+chain use 1-4 (chain forwards the rest over MIDI as before).
+Next:
+  1. Your results from probe 1 and probe 2 (does code at a new DSP address run?).
+  2. DSP side: voice C + 2x DCO C per core at the addresses in B, post/mixer for voices 5-6, core-1 budget.
+  3. Add the voice-C/DCO-C rows to the model-load hook (zeros in JUNO-106 mode), then HW test 3 (doubling build).
+
+HARDWARE RESULTS 26 Nov 2026 21:06
+  Probe 1 (six_probe1_ext): sounds fine -> image extension + heap move work. ARM extension space is PROVEN.
+  Probe 2 (six_probe2_hook): JUNO-60 sounds normal -> the 474-no-op program at core-1 0x6100 did NOT cost time.
+    Either (a) the DSP does not run code at an unlisted address (slot sequencing is fixed somewhere), or
+    (b) the hook/row did not take effect on the unit. NEXT SESSION: tell these apart first, e.g. probe 2b that puts
+    the same no-ops into an EXISTING slot address (e.g. append to the core-1 0x6000 helper row) via the hook:
+    voices drop -> hook works and (a) is true -> find the DSP slot list/sequencer (base program 0x0000, 0x7FF2
+    trailer, init writes 0x6001D3xx-0x6001D4xx). No drop -> the hook path is the problem.
+  The 6-voice ARM build (six_full) must NOT be flashed until voices 5-6 have DSP programs that run.
+  Unit currently runs probe 2 (= current dco2x sound in both models).
+  Probe 2b (six_probe2b_slot, MD5 fe08d654...): same hook, 474 no-ops added to the EXISTING core-1 voice-B slot
+    (0x2500) in JUNO-60 mode -> JUNO-60 "doesn't work", JUNO-106 works.
+    => The model-load hook and the extra queue rows WORK on the unit (queue capacity 12 OK).
+    => Probe 2's program at the new address 0x6100 was loaded but NOT executed: the DSP only runs code at
+       slots it is told about. NEXT: find the DSP slot list / sequencer (where 0x1200/0x2500/0x3800/0x5000/
+       0x4800/0x6000 are named: DSP base program at 0x0000 (row 0x600B6970, 0x1E bytes), the 0x7FF2 trailer,
+       control words 00aY "call", or registers written at init 0x6001D3xx-0x6001D4xx / driver 0x0100A0xx).
+       Cheap alternative while that is open: reuse slot addresses that already run, e.g. put voice C into
+       free space INSIDE an existing slot's program by appending it before that slot's end marker
+       (core 1: voice B slot 0x2500 has room up to 0x3800).
+
+SESSION 2 FINDING (26 Nov 21:15): WHY 0x6100 DID NOT RUN - THE DSP SLOT TABLE
+  The ESC2 has a hardware slot table per core: registers 0x40100090-0x4010009C (core 0) and 0x401000B0-0x401000BC
+  (core 1), 4 words each = 8 entries per core (two 16-bit halves per word, enable bits 15 / 31). Driver copy at
+  driver+0x8A8..0x8D4 (driver 0x2000159C); enable code ITCM 0x0100C0D6 (via 0x6004248A), used by the dynamic slot
+  loader 0x6001CC8A (0x60020D78: slot indices 2-5 per core = 0x3F00/0x4F00/0x5700/0x6700, 0x3800/0x4800/0x5000/0x6000).
+  8 entries per core = exactly the 8 programs each core loads:
+     core 0: 0x1000 pre, 0x1400 post, 0x1900 vA, 0x2C00 vB, 0x3F00 dcoA, 0x4F00 helper, 0x5700 dcoB, 0x6700 helper
+     core 1: 0x0300 pre, 0x0700 fx,   0x1200 vA, 0x2500 vB, 0x3800 dcoA, 0x4800 helper, 0x5000 dcoB, 0x6000 helper
+  (mapping of entries to addresses still to be confirmed by emulating the init writes to 0x401000xx).
+  => The table is FULL, so no new slot can be added. BUT in JUNO-60 mode the helper slots are 14-byte EMPTY stubs:
+     core 0 0x6700 (free to 0x7FF2 = 6.3 KB) and core 1 0x6000 (free to 0x7FF2 = 8 KB) are registered, running
+     slots with room for voice C + 2x DCO C as ONE combined program (~3 KB + 1.5 KB). Probe 2b proved rows queued by
+     our hook into a registered slot run. (0x4F00/0x4800 slots: only 2 KB each.)
+  PLAN FOR VOICES 5-6 (DSP side):
+     core 0: combined "DCO C + voice C" program loaded at 0x6700 (replaces the stub row in JUNO-60 mode)
+     core 1: combined "DCO C + voice C" program loaded at 0x6000
+     JUNO-106 mode: Roland's own helper rows reload those slots, nothing extra needed.
+     Then: post/mixer (core 0 0x1400) reads voices 5-6; ARM layer (six_ctl + ka6, done) unchanged.
+  Next step: build the combined programs (asmtext.py relocation to the addresses in section B), check offline,
+  then the "doubling" hardware test (voice 1 -> voice 5, voice 3 -> voice 6) before enabling ka6.
+  CORRECTION (21:20): the 0x40100080-0x401000FC registers are initialised to fixed values (0x8044 / 0) at
+  ITCM 0x0100C8C0, not to program addresses -> the "hardware slot table" reading above is UNPROVEN.
+  Probe 2c (rebuild/six_probe2c_6000, MD5 5826db98...): 474 no-ops at core-1 0x6000 (JUNO-60's 14-byte empty
+  helper slot) in JUNO-60 mode; JUNO-106 keeps Roland's 0x6000 helper (only 0x6024.. zeroed).
+    voices drop in JUNO-60 -> the helper slot runs: voice 6 can live at 0x6000 (and voice 5 at core-0 0x6700).
+    normal -> helper slots don't run either; DSP sequencing still unknown.
+  PROBE 2c RESULT (21:18): JUNO-60 FREEZES, JUNO-106 fine.
+    => Code at core-1 0x6000 (JUNO-60's empty helper slot) RUNS and costs time. Voice 6 goes there (8 KB free);
+       voice 5 at core-0 0x6700 (6.3 KB free, same kind of slot - assumed, check with the doubling build).
+    => Freeze (not just drops) at ~1,114 + 480 = ~1,594 estimated: earlier probes froze at >= 1,605, so the
+       real JUNO-60 core-1 load is probably a little ABOVE 1,114 (or the slot costs a few extra). Core-1 margin
+       for 6 voices (planned 1,551 vs 1,559 proven) must be re-measured before the final build: e.g. a probe with
+       N no-ops at 0x6000 stepping N to find the exact drop point with the dco2x firmware.
+  NEXT: DSP programs: core 0 0x6700 = DCO C + voice C (voice 5), core 1 0x6000 = DCO C + voice C (voice 6), at
+  the addresses in section B; mixer; then the doubling hardware test.
+
+FIRST 6-VOICE BUILD (27 Nov 2026): rebuild/six6/BQ_UPD.BIN (MD5 52adfcf8a1ad3e34f70017cc472cf2b6)
+  DSP (stage3_arm/dsp): voice C = voice B + 2x DCO B relocated word by word at the A/B difference positions
+    (bank0 +0x1C8 into the free block, bank1 +0x18, A0xx/C0xx per section B, DCO param C0BA/C0B3),
+    voice then DCO in one program: core 0 @0x6700 (4,500 B), core 1 @0x6000 (4,520 B).
+    Voice 5 output = core-0 bank-0 cell 0361; voice 6 output = A10A (a107 copy -> A106, unused).
+    Post 0x1400: +4 instructions (A10A -> 07F0; core-0 sum += [0361], core-1 sum += [07F0]).
+    Execution order assumed = row/registration order (post last on core 0) - consistent with Roland's own
+    read offsets (DCO->voice +1, voice->post +0).
+  ARM: six_ctl + ka6 + model-load hook (rows above in JUNO-60, zeros after the 0x22 helpers in JUNO-106),
+    queues 8 -> 12. Emulator: control 0 fails, allocator 26,448 steps = Roland at N=4, e2e 6 voices JUNO-60.
+  RISK: core-1 load ~1,114 + 437 = ~1,551 estimated; probe 2c suggests the real load is a bit higher, so JUNO-60
+    may drop voices or freeze (recover via update mode). Core 0 has room.
+
+*** 27 Nov 2026 07:34 - SIX VOICES WORK ON THE UNIT: rebuild/six6f/BQ_UPD.BIN (MD5 ccf834ef839eca14bc3e5cdc4459df99) ***
+  JUNO-60 mode plays 6 voices (user: "All 6 voices are sounding"). Fixes on the way there:
+   1. one ff71 / ff70 pair per program (a second ff70 ends the program: voice+DCO must be merged, not appended)
+   2. voice 5-6 settings pushed from the parameter store on every JUNO-60 set-up (six_resync)
+   3. data cells BELOW 0x400 (bank 0) and in 2000-203F (bank 1): Roland never uses more; higher addresses
+      aliased and gave white noise. Final maps (dsp/make_vc.py BLOCKS): c0 126-199->2EE, 2B6-2ED->362;
+      c1 1C6-239->2C6, 356-38D->38E; bank1 c0 2030/31->2024/25, c1 202A/2B->2020/21; post scratch 03F0.
+  Loads (counted): core 0 ~1,422, core 1 ~1,554 instructions/sample.
+  Still to do: remove the direct ka6 -> synth call (ka6d.c) if the parameter store does deliver voices 5-6
+  (test a build without it), unison/solo/porta/arp/hold checks, level balance of the two mix paths
+  (core 0 now carries 3 voices, core 1 carries 3), long-run stability, JUNO-106 regression check.

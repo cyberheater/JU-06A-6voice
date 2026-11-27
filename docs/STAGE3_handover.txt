@@ -1,0 +1,41 @@
+6-VOICE JU-06A - STAGE 3 HANDOVER  (26 Nov 2026)  - start a new session from this file
+=====================================================================================
+STATUS
+  * Budget measured on the unit: ~1,570 instr/sample/core (1,559 OK, 1,583 drops voices, >=1,605 freezes).
+  * Stage 1 (memory): STAGE1_memory_map.txt - free DSP memory exists; 3rd voice/DCO need chosen addresses.
+  * Stage 2 (cheaper DCO): DONE and proven on hardware (STAGE2_dco_breakdown.txt). 147 instr vs 257.
+  * Unit currently runs rebuild/dco2x_4voice/BQ_UPD.BIN (JUNO-60 4 voices with 2x DCO; JUNO-106 untouched).
+  * Target: JUNO-60 mode 6 voices -> core1 240 + 3 x (290 + 147) = 1,551; core0 112 + 3 x (287 + 147) = 1,414.
+    JUNO-106 mode stays 4 voices (no budget) -> the allocator's voice count must depend on the mode.
+
+TOOLS (work dir on the device VM ~/ju06a, copies in sixvoice/; repo clone ~/plugout, commit c92de85)
+  extract60.py, make_dco2x.py, asmtext.py (repo disasm<->asm, exact), build_dco2x_fw.py,
+  rebuild/bq_build.py (safe container rebuild), rebuild/probe_build.py, lzss_enc.py (byte-identical LZSS).
+  dsplift.py --bq2 lifts JU-06A programs; simulator is NOT reliable for the sub-oscillator (flags).
+
+STAGE 3 - DSP SIDE (understood)
+  1. Third voice per core: relocate a voice program + 2x DCO copy to free addresses (bank0 038e-07ff core1,
+     02ee-07ff core0; new bank5 / bank6 / bank1 slots), using asmtext.py to rewrite operand addresses.
+     Relocation rule from copies: bank0 +0xC8, bank5 +0x20 (core1) / +0x40 (core0), bank6 +0x40, bank1 +0x18,
+     but the "next" slot collides -> map each address class to a chosen free block.
+  2. DSP program memory: where to place voice 3 and DCO 3 code (core1: 0x6022-0x7FF2 free = 8 KB; core0 0x6722-
+     0x7FF2 = 6.3 KB; a 2x DCO is 1.5 KB, a voice ~3 KB) and how to get them loaded: the program lists
+     (addr, len, ptr) rows - count/terminator rules and space in the image still to be worked out.
+  3. Mixer: core-0 post program (0x1400) reads voice outputs a10b-a112 -> add voices 5-6.
+  4. Patch tables (0x600CA0C6, 12-byte entries {type 2/3/4, DSP byte addr, offset}) exist only for JUNO-106
+     voices, fx and init - none for JUNO-60 voices/DCOs.
+
+STAGE 3 - ARM SIDE (open, the risky part)
+  * Allocator: key_asgn.cpp code ~0x600057B8-0x60006300: 'cmp rX,#4' loops, 4-entry arrays at obj+0x08 and
+    obj+0x218 (next field at +0x18 -> arrays must move). Chain mode, unison, chord memory, arpeggio use voices.
+  * Per-voice DSP writes: find where pitch/gate etc. (bank5 a080.., a0a0.. core1; a080/a0c0 core0) and per-voice
+    params (bank6 c031../c071.. core1; c038/c078 core0) are written. ESC2 driver: DSP windows 0x40140000/
+    0x40160000 (+0x4000 sub-area), data/param window 0x40101000 (+0x400 = core1, word-indexed), indirect
+    program-memory port 0x40100900/904 (0x40000000 | type<<28 | 0x50000 core0 / 0x70000 core1 + byte addr).
+    Driver entry points: 0x600C90DC (11 callers), 0x600CA160 (6), 0x600CA0A2 (1); the code at 0x600CA34C-
+    0x600CA440 is the case bodies of a switch (no separate functions, no pointers to them).
+  * Model select: parameter 107 -> table 0x600BF1A4 (0 = JUNO-60 C/D/H lists, 1 = JUNO-106 A/B/F/G).
+  * No free space in the image (bss memset from 0x600BF50C): new data/code must reuse space.
+
+SAFETY RULES (proven): keep loader/Updater/SUB-CPU/tail identical (bq_build.py enforces); update mode always
+recovers (hold ARPEGGIO ON/OFF at power-on); never use BQ_ROM.BIN/PX11_ROM.BIN names.

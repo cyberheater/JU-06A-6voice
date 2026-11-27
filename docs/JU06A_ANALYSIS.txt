@@ -1,0 +1,777 @@
+================================================================================
+ ROLAND JU-06A ("ESC2") FIRMWARE REVERSE-ENGINEERING — CONSOLIDATED FINDINGS
+================================================================================
+ Subject : BQ_UPD.BIN  (system v1.02, build 21-0121_14:32:40)
+ Source  : <JU06 folder>/boutique_sys_102/BQ_UPD.BIN
+ Method  : static analysis of the firmware, comparison against JP-08 / D-05
+           firmware, board photographs, and Roland public OEM documentation.
+ Date of analysis: this session.
+
+ This document consolidates every finding. It states clearly what is PROVEN,
+ what is MEASURED, what is INFERRED, and what remains UNKNOWN.
+
+
+================================================================================
+ 1. THE QUESTION
+================================================================================
+
+ The JU-06A is a 4-voice instrument. The original Juno-106 it models was 6-voice.
+ Question: could the hardware support 6 voices?
+
+ ANSWER (see section 9): Yes, feasibly. Core 0 of the DSP would run at 75.5%
+ utilisation versus the 75.1% that the JP-08 — a shipping product on the same
+ silicon — already runs. Core 1 would run ~9% above the heaviest observed
+ configuration. Both fit inside the budget. The remaining obstacles are
+ engineering, not hardware limits.
+
+
+================================================================================
+ 2. CONTAINER FORMAT  [PROVEN — all checksums verified]
+================================================================================
+
+ File is a raw 4 MB flash image plus a 16-byte tail: 4,194,320 bytes (0x400010).
+
+ Layout:
+   0x000000  "ESC91.000" descriptor + boot loader        0x258C bytes
+   0x010000  PX-11:Updater       v1.01  (LZSS)           0x22813
+   0x040000  PX-11:SUB-CPU       v1.01  (raw)            0x04168
+   0x080000  PX-11:Appli         v1.02  (LZSS)           0x8103F
+   0x10103F .. 0x3FFFFF   0xFF erase filler (~3.0 MB)
+
+ Top-level descriptor at file offset 0x00:
+   0x00  "ESC91.000" + zeros                       12-byte id
+   0x0C  0x0000255C      boot-loader image length
+   0x10  0x00400000      flash span (4 MB)
+   0x14  0x0AAA6808      unknown
+   0x18  0x00000000
+   0x1C  0x34224310      unknown
+   0x20  0x00002301      unknown
+   0x24  0x000004B0      unknown
+   0x28  0x01631151      unknown
+   0x2C  0xFFFFFFFF      terminator
+   Loader image starts at file offset 0x30 -> 0x30 + 0x255C = 0x258C, exactly
+   where the 0xFF filler begins. Confirms the mapping.
+   The four "unknown" words are NOT a byte-sum or CRC-32 of any obvious range.
+
+ Section header (0x40 bytes, at 0x10000 / 0x40000 / 0x80000):
+   +0x00 char name[16]     "PX-11:Updater" etc.  (D-05 uses prefix "BQ3:")
+   +0x10 char build[16]    "21-0121_14:32:40"
+   +0x20 char version[8]   "1.011460"
+   +0x28 u32  load address
+   +0x2C u32  header size (0x40)
+   +0x30 u32  stored size
+   +0x34 u32  checksum = 32-bit byte-sum of stored data
+   +0x38 u32  load address (repeat)
+   +0x3C u32  image size   (stored != image  =>  LZSS)
+
+ Sections:
+   PX-11:Updater  load 0x60000000  stored 0x0227D3  image 0x02BE60  LZSS  OK
+   PX-11:SUB-CPU  load 0x08000000  stored 0x004128  image 0x004128  raw   OK
+   PX-11:Appli    load 0x60000000  stored 0x080FFF  image 0x0CE374  LZSS  OK
+
+ Compression: LZSS, 4096-byte window pre-filled 0x00, write cursor starts 0xFEE,
+ flag byte LSB-first (1 = literal), match = 12-bit position + 4-bit (length-3).
+
+
+================================================================================
+ 3. THE HARDWARE  [PROVEN from firmware + board photos + OEM data]
+================================================================================
+
+ SoC:  ROLAND ESC2
+       Package marking (read from board photo):
+         "Roland ESC2"
+         "5100015275"        Roland part number
+         "1647  B03"         date code 2016 week 47, lot/site B03
+         "E1"                revision (lowest confidence)
+       ASIC designation reported as R8A02021BG.
+       Contains: ARM Cortex-M core + TWO custom DSP cores on one die.
+
+ DSP core clock: 147.456 MHz  (= 3072 fs at 48 kHz)
+       Generated on-chip by PLL locked to external MCK.
+       3072 = 12 x 256fs  or  8 x 384fs.  Both integer - corroborates the figure.
+
+ Audio: 48 kHz, 24-bit, I2S.
+       MCK in: 12.288 MHz (256fs) or 18.432 MHz (384fs), selected by MCK_SEL.
+       BCK out 3.072 MHz (64fs), WCK out 48 kHz.
+
+ DSP cores memory-mapped at:
+       0x40140000 - 0x4015FFFF   DSP core 0 window
+       0x40160000 - 0x4017FFFF   DSP core 1 window
+       Each core: 32 KB program memory, 0x0000-0x7FFF, 16-bit words.
+
+ Sub-CPU:  STM32F1-series Cortex-M3 (proven by peripheral map):
+       0x40010800 GPIOA   0x40012400 ADC1    0x40013800 USART1
+       0x40010C00 GPIOB   0x40012C00 TIM2    0x40021000 RCC
+       0x40011000 GPIOC   0x40013400 TIM4
+       0x40011400 GPIOD
+       0x40011800 GPIOE   <- only on >=100-pin packages
+       Flash at 0x08000000, SRAM at 0x20000000, initial SP 0x20001580.
+       Textbook STM32F103 layout. Likely on the front-panel board (not visible
+       in either board photo).
+
+ Memory map (main SoC):
+       0x01000000  RAM1   - loader runs here at boot; later Appli data area
+       0x20000000  RAM2
+       0x40000000 / 0x40010000 / 0x40028000 / 0x40100000  peripherals
+       0x40140000, 0x40160000  DSP cores
+       0x60000000  XRAM/XIP - Appli and Updater execute from here
+       0xE0000000  Cortex-M system control space
+
+ Board photographs (2 images, front + reverse):
+       Front:  Roland ESC2 SoC, 74VHC244 octal buffer
+       Reverse: TL072C dual JFET op-amp, NJM13700 (JRC) dual OTA
+       NO separate DAC or codec chip on either side -> DACs are INTEGRATED
+       in the ESC2. The TL072 + 13700 form a small analog reconstruction /
+       output filter stage. Consistent with a digital synth, not an analog one.
+       No external DRAM or flash part visible.
+
+ CPU: ARM Cortex-M, Thumb-2 (ARMv7-M). sdiv/udiv present in anchored code.
+       Cortex-M3 vs M4 not conclusively narrowed (three smlabb/smlawb
+       occurrences hint M4, but that is thin evidence).
+
+
+================================================================================
+ 4. THE FOUR CPU IMAGES  [PROVEN — disassembly verified byte-exact]
+================================================================================
+
+   image    load addr    size      insns    anchored  funcs  strings  note
+   ---------------------------------------------------------------------------
+   Loader   0x01000000    9,564     3,062     2,590      69      12   176-entry
+                                                                    vector table
+   SUB-CPU  0x08000000   16,680     4,982     4,615     186       1    72-entry
+                                                                    vector table
+   Updater  0x60000000  179,808    58,348    35,818     772     176   flash/backup
+                                                                    application
+   Appli    0x60000000  844,660   163,584   111,439   2,816     920   the synth
+
+ All four listings are GAPLESS AND EXACT. Two independent checks:
+   (a) the renderer asserts that emitted spans tile [base,end) with no gap,
+       overlap or overrun;
+   (b) tools/verify.py re-parses each finished listing, assigns a byte length to
+       every line, and confirms missing=0 extra=0 dup=0.
+   Result for all four:  OK.
+
+ Loader: USB downloader. Strings: src_usb\usbh_dma_drv.cpp,
+   "++timeOutCnt < TIMEOUT_LIMIT", assert formatter "%s(%d) _ASSERT: %s\n".
+   Initial SP 0x01011490. Reset vector -> trampoline at 0x010004A0
+   (ldr r0,=0x010002C1 ; bx r0) -> C startup at 0x010002C0.
+   Vector table 0x01000000-0x010002C0, 176 entries. NMI/HardFault/MemManage/
+   BusFault/UsageFault/SVCall/DebugMon/PendSV all -> individual "b ." traps.
+   SysTick -> 0x01000304. 160 IRQ slots all -> Default_Handler.
+
+ Updater: flash-update / USB mass storage. Strings include BACKUP\BQ_ROM.BIN,
+   BACKUP\ROMINFO.TXT, driver\sub_cpu_update.cpp, driver\sub_cpu_mgr.cpp.
+
+ SUB-CPU: C++ program (SIGPVFN: Pure virtual fn called). Panel/keys/MIDI side.
+
+ Appli: the synthesizer. Assertion strings expose the source tree:
+   control\sw_server.cpp, control\task_ctrl.cpp, control\task_ctrl_bootmode.cpp,
+   control\pow_mgr.cpp, control\pdw\pdw_fifo.cpp, driver\cyclic_handle.c,
+   driver\dev_test.cpp, driver\led_drv.c, driver\sub_cpu_drv.cpp,
+   driver\sub_cpu_mgr.cpp, driver\sub_cpu_update.cpp, driver\ad_drv2.c,
+   driver\esc2_dsp_drv.cpp, driver\esc2_dsp_drv_init.cpp,
+   midi\casgn_synth.cpp, midi\key_asgn.cpp
+
+ Appli startup at 0x60000000: disables exceptions (msr basepri,#8), then a
+ table-driven init of repeated (dst, len, src) triples feeding memcpy
+ (sub_60000080) and memset (sub_6000009E):
+   memcpy(0x01000300, 0xE99C, 0x600BF50C)   ; 60 KB image -> RAM1
+   memset(0x0100EC9C, ...)                  ; RAM1 bss
+   memcpy(0x01010000, 0x0064, 0x600CDEA8)
+   memset(0x01010064, 0x7080)
+   memcpy(0x01020000, ..., 0x600CDF0C)
+
+
+================================================================================
+ 5. THE 4-VOICE LIMIT IS COMPILED IN  [PROVEN]
+================================================================================
+
+ Voice allocator is a single large function at 0x600057F0.
+
+   cmp rX, #4            14 occurrences
+   movs rX, #4            8 occurrences
+   cmp rX, #5             1 occurrence
+   ldr/str [rX, #8]      20   (voice array at obj+0x08)
+   ldr/str [rX, #0x218]   4   (second 4-entry array at obj+0x218)
+
+ Example:
+   600057F0  push.w {r4,r5,r6,r7,r8,sb,sl,lr}
+   60005844  cmp    r5, #4        ; voice-scan loop bound
+   60005846  blt    0x6000581c
+   60005862  cmp    r0, #4        ; second 4-iteration loop
+   60005864  blt    0x60005854
+   6000586A  movs   r5, #4        ; index one past the array
+
+ No polyphony field is loaded from ROM or from the update image anywhere in the
+ allocator. The 4 is a literal in the instruction stream.
+
+ CONSEQUENCE: raising it to 6 requires editing or recompiling the ARM firmware.
+ It is NOT a configuration setting.
+
+
+================================================================================
+ 6. DSP PROGRAM MEMORY  [PROVEN — from descriptor tables]
+================================================================================
+
+ Each DSP core has 32 KB program memory: 0x0000-0x7FFF, 16-bit words.
+ Every program table ends with a write at 0x7FF2 (the final 14 bytes).
+
+ Descriptor row format (12 bytes):
+   +0  u32 source pointer into the image
+   +4  u32 DSP byte address
+   +8  u32 length in bytes
+
+ JU-06A slot map (largest load per slot):
+   core 0 : 0x007A +0x038   0x00B2 +0x1EA
+            0x1000 +0x2C8   0x1400 +0x20C      <- front-ends
+            0x1900 +0xDD6   0x2C00 +0xDD6      <- VOICES 1 and 2
+            0x3F00 +0xBDE   0x4F00 +0x022
+            0x5700 +0xBDE   0x6700 +0x022      <- effect programs F
+            0x7FF2 +0x00E
+   core 1 : 0x0000 +0x06A
+            0x0300 +0x2B6   0x0700 +0xA2E      <- front-ends
+            0x1200 +0xDE0   0x2500 +0xDE0      <- VOICES 1 and 2
+            0x3800 +0xBDE   0x4800 +0x022
+            0x5000 +0xBDE                      <- effect programs G
+            0x7FF2 +0x00E
+
+ Voice slot stride = 0x1300:
+   core 0: 0x1900 -> 0x2C00 -> next would be 0x3F00
+   core 1: 0x1200 -> 0x2500 -> next would be 0x3800
+
+ THE 3rd-VOICE COLLISION: the natural third voice slot (0x3F00 / 0x3800) is
+ occupied by an effect program in BOTH the JU-06A and the JP-08. This is
+ systematic, not coincidental.
+
+ BUT free space exists elsewhere. Free gaps, JU-06A:
+   core 0: 0000-1000 (4096), 12C8-1400 (312), 160C-1900 (756),
+           26D6-2C00 (1322), 39D6-3F00 (1322), 4ADE-4F00 (1058),
+           4F22-5700 (2014), 62DE-6700 (1058), 6722-7FF2 (6352)
+   core 1: 1FE0-2500 (1312), 32E0-3800 (1312), 43DE-4800 (1058),
+           4822-5000 (2014), 5BDE-7FF2 (9236)
+ A third voice needs 3542 B (core 0) / 3552 B (core 1).
+   core 0: 6352 bytes free at 0x6722  -> FITS
+   core 1: 9236 bytes free at 0x5BDE  -> FITS
+ So program memory is NOT the blocker; the voice just cannot sit at the natural
+ stride position.
+
+
+================================================================================
+ 7. THE ESC2 INSTRUCTION SET  [FORMAT PROVEN; MNEMONICS NOT RECOVERED]
+================================================================================
+
+ 7.1 Instruction width: 16 bits, fixed.   [PROVEN]
+     Every program slot begins with a 14-byte stub. 12 of the 17 stubs are the
+     identical byte sequence FF71 0A02 FF70 0A02 00F8 0B02 0000.
+     A 14-byte object cannot consist of 32-bit instructions; 14 = 7 x 2, so the
+     width divides 14 and is at most 2 bytes. Width is exactly 16 bits, fixed.
+     There are no variable-length forms.
+
+ 7.2 Word layout:  opcode[15:10] : A[9:5] : B[4:0]   [PROVEN]
+     Proof: program F (core 0) and program G (core 1) are the same program
+     differing only in operands. 1501 aligned words, 88.1% identical, 178 differ.
+
+       word deltas           : {160: 178}    <- EVERY one
+       opcode[15:10] changed : 0 / 178
+       A[9:5]        changed : 178 / 178
+       B[4:0]        changed : 0 / 178
+       A-field delta         : {5: 178}
+
+     The decisive detail is 160 = 5 << 5. If bits 9..0 were one operand the
+     delta would be +5; it is +160, so the change is confined to a field that
+     starts at bit 5. Bits 15-10 never move -> opcode. Bits 4-0 never move ->
+     separate field.
+
+     Validated on 10 of 12 pairs with >70% similarity: opcode changed 0 times
+     out of 1200+ differing words.
+
+     CAVEAT: all 64 values of [15:10] are used, supporting a 6-bit opcode, but
+     the variant test cannot exclude a 5-bit opcode with a 6-bit A field,
+     because the relocating variants never push A high enough to exercise bit 10.
+
+ 7.3 Opcode usage (27,369 words from 22 program blobs; all 64 used):
+     op00  7467 (27.28%)   op02  1653 (6.04%)   op07  1124 (4.11%)
+     op03  1113 (4.07%)    op05   966 (3.53%)   op0B   898 (3.28%)
+     op0C   828 (3.03%)    op0D   717 (2.62%)   op23   657 (2.40%)
+     ...  remaining each < 2.3%
+     0x0000 (op00 A0 B0) is the most common single word: 2598 occurrences,
+     9.5% of the corpus. Whether it is a true NOP is undetermined.
+
+ 7.4 Field A == 31 is heavily favoured by seven opcodes (signature of an
+     implicit/accumulator operand):
+       op1F 74.5%   op23 69.4%   op1B 69.2%   op27 59.5%
+       op2B 58.1%   op3B 57.7%   op17 55.7%
+
+ 7.5 No branches. A and B are 5-bit fields (0-31) and cannot encode a program
+     address (< 0x8000). The DSP therefore steps through each slot's program
+     once per sample. This is why program-memory occupancy IS the workload.
+
+ 7.6 NOT RECOVERED: no mnemonics, no register/accumulator model beyond the
+     A=31 observation, no immediate forms, no data-memory map, no cycle model
+     per opcode. Listings print opcodes numerically as op00 ... op3F.
+
+ 7.7 The relocation idiom: a second instance is the SAME stored data read from a
+     shifted window, with the A operand offset by +5.
+       JU-06A program F    sources 0x600B9500 / 0x600B9504  (4 bytes apart)
+       JU-06A program B    sources 0x600B16B0 / 0x600B16D0  (32 bytes apart)
+       JP-08  core0 voices sources 0x60148BB8 / 0x60148B98  (32 bytes apart)
+     A third instance would be a further window offset with A offset +10 - but
+     that data does not exist in the image, so a third voice program would have
+     to be GENERATED, not merely placed.
+
+
+================================================================================
+ 8. CROSS-FIRMWARE COMPARISON  [PROVEN]
+================================================================================
+
+ All three firmwares in <JU06 folder>/ carry the
+ SAME boot loader and the identical 0x30-byte descriptor.
+
+   product  file                    Appli image  section prefix
+   JU-06A   boutique_sys_102/BQ_UPD.BIN  0x0CE374   PX-11:
+   JP-08    JP08/BQ_UPD.BIN              0x1760B4   PX-11:
+   D-05     D05/BQ3_UPD.BIN              0x187064   BQ3:
+
+ JP-08: same architecture, ALSO 4 voices, same voice slot addresses and same
+   0x1300 stride. Only the non-voice front-end slots differ:
+       core 1 front-ends  JU-06A: 0x0300 (0x2B6), 0x0700 (0xA2E)
+                          JP-08 : 0x0400 (0x00E), 0x0800 (0x9BC)
+   Both pack into the same free window 0x0000-0x1200.
+   => general program placement is a linker choice; voice placement is rigid.
+
+ D-05: same descriptor format (19 tables terminated by the same 0x7FF2 marker),
+   but far more granular. 22 slots of >=100 words; largest 1462 words.
+   Its voice-bank slots run at a 0x800 stride:
+       0500 0D00 1500 1D00 2500 2D00
+   versus JU-06A/JP-08's 0x1300.
+   => THE VOICE SLOT STRIDE IS A LAYOUT CHOICE, NOT A HARDWARE REQUIREMENT.
+   This matters: a third voice can be placed in any suitably sized free hole
+   rather than being forced into the occupied 0x3F00 / 0x3800 slot.
+
+ Per-core instruction demand (words/sample, 1 resident word = 1 instruction):
+   JU-06A  core0 7505   core1 8257   total 15762
+   JP-08   core0 9223   core1 8727   total 17950
+   D-05    union 16027 (core split not established)
+ All three cluster in a 16,000-18,000 band.
+
+
+================================================================================
+ 9. THE CYCLE BUDGET — THE DECISIVE CALCULATION
+================================================================================
+
+ ESC2 DSP core clock 147.456 MHz at fs = 48 kHz
+   => 147,456,000 / 48,000 = 3,072 cycles per sample, per core
+
+ Demand vs supply:
+
+   configuration                        words/sample  words/cycle  vs heaviest
+   ---------------------------------------------------------------------------
+   JU-06A core0, 4 voices                    7,505         2.44     -18.6%
+   JU-06A core1, 4 voices                    8,257         2.69     -10.5%
+   JP-08  core0, 4 voices (SHIPPING)         9,223         3.00        -
+   JP-08  core1, 4 voices (SHIPPING)         8,727         2.84        -
+   JU-06A core0, 6 voices                    9,276         3.02      +0.6%
+   JU-06A core1, 6 voices                   10,033         3.27      +8.8%
+
+ Issue width is bounded below by the fact that the JP-08 ships at all:
+
+   width  capacity (words/sample)   verdict
+   ---------------------------------------------------------------------------
+   1-wide         3,072             IMPOSSIBLE - JP-08 would need 300%
+   2-wide         6,144             IMPOSSIBLE - 150%
+   3-wide         9,216             IMPOSSIBLE - 100.1%
+   4-wide        12,288             feasible   - JP-08 at 75.1%
+   8-wide        24,576             feasible   - JP-08 at 38%
+
+ => THE ESC2 IS AT LEAST 4-WIDE.
+
+ At the minimum consistent width (4-wide):
+
+   configuration                        % of 12,288 words/sample capacity
+   ---------------------------------------------------------------------------
+   JU-06A, 4 voices                     61.1% core0  /  67.2% core1
+   JU-08, 4 voices (SHIPPING)           75.1% core0  /  71.0% core1
+   JU-06A, 6 voices                     75.5% core0  /  81.6% core1
+
+ CONCLUSION: A 6-voice JU-06A would run core 0 at 75.5% utilisation,
+ indistinguishable from the 75.1% the JP-08 already ships, and core 1 at 81.6%,
+ about 9% above anything observed. Both fit inside the budget with 18-25%
+ headroom remaining. If the ESC2 is wider than 4-wide, the margin is larger.
+
+ Assumptions:
+   (1) 1 resident program word = 1 issued instruction per sample. This is the
+       load-bearing assumption. Note the RELATIVE result is robust regardless,
+       because both products are measured identically on the same silicon, so
+       any systematic error cancels.
+   (2) Issue width >= 4 (derived above).
+   (3) Per-sample budget = core clock / fs, with no cycles reserved for I/O, DMA
+       or slot overhead. Real utilisation is therefore somewhat higher, which
+       makes core 1's 81.6% the figure to watch.
+
+
+================================================================================
+10. WHAT WAS RULED OUT  [negative results worth recording]
+================================================================================
+
+ - Audio sample rate is NOT a constant in the firmware: no 0xAC44, 0xBB80,
+   0x7D00 or 0x17700 anywhere. It comes from the I2S clocking, not from data.
+ - No DSP utilisation or cycle-counter register is polled by the ARM.
+ - The DSP blocks 0x4014xxxx / 0x4016xxxx are touched ONLY during init: 8
+   references total, all inside 0x6001D32x-0x6001D4xx.
+ - The audio master clock MCK (12.288 / 18.432 MHz) is NOT the compute clock.
+   At those rates the DSP would need 24-36 instructions per cycle. MCK sets the
+   audio framing budget only; the two are separate clock domains.
+ - Clock/PLL configuration is spread across blocks with no determinable
+   semantics (0x40007000, 0x4000740C, 0x40028000, 0x40008C00, 0x40044000,
+   0x40029800, 0x40100000 which is the busiest at 526 accesses).
+ - No separate DAC/codec on either board side -> DACs are inside the ESC2.
+ - No external DRAM or flash part visible on either board side.
+
+
+================================================================================
+11. ROLAND PUBLIC OEM DOCUMENTATION  [examined, mostly not applicable]
+================================================================================
+
+ Directory: roland.co.jp/solution/images/products_services/  (found via the
+ Wayback CDX index; the current site 404s).
+
+   01-DSP-R_PinDescription.pdf                30-pin I2S audio DSP
+   01-DSP-R_ElectricalSpecifications.pdf
+   01-DSP-R_ElectricalSpecificationsDetails.pdf  AC timing / clocking
+   01-DSP-R_MechanicalDrawing.pdf
+   01-SCH-R_PinDescription.pdf                "Sound Chip R" module
+   01-SCH-R_ElectricalSpecification.pdf
+   01-SCH-R_MechanicalDrawing.pdf
+
+ These are OEM MODULES sold to third parties, not the Boutique SoC. Neither
+ contains an instruction set, opcode table, MIPS figure or cycle count.
+
+ DSP-R clocking (as specified):
+   MCK (pin 7)  INPUT   external oscillator 12.288 MHz (256fs) or 18.432 (384fs)
+   MCK_SEL (24) input   selects 256fs vs 384fs
+   BCK (pin 16) OUTPUT  I2S bit clock 3.072 MHz (64fs)
+   WCK (pin 15) OUTPUT  I2S word clock 48 kHz (1fs)
+   i.e. clock SLAVE on MCK, clock MASTER for BCK/WCK. fs fixed at 48 kHz.
+   DSP-R: 3 in (MIC1/MIC2, MUSIC, AUX), 3 out (MIC, MAIN, SUB), UART 38400 bps,
+   220 mA at 3.3 V.
+
+ SCH-R is structurally closer to the Boutique: a connectorised module with
+   3x I2S DAC out, 3x I2S ADC in, 2x MIDI IN, MIDI OUT, PLL, 300 mA, and an
+   xUPDATE pin "power on L = system update mode, H = application mode" - which
+   is EXACTLY the JU-06A update behaviour. Same product lineage.
+
+ Value of these documents: they establish Roland's DSP generation of this era is
+ standardised at 48 kHz / 24-bit I2S. That is the only reason the cycle budget
+ calculation could be anchored to a documented sample rate rather than a guess.
+
+ ESC2 internal specifics are NDA-restricted to OEM partners; the public set
+ covers hardware integration and UART control only.
+
+
+================================================================================
+12. WHAT IS STILL UNKNOWN
+================================================================================
+
+ 1. DSP DATA / PARAMETER MEMORY MAP. Each voice needs parameter space. The
+    figure of +0xC8 data / +0x40 param per voice from earlier notes was NOT
+    independently verified in this work. Needed to know whether two more voices'
+    parameters fit, and to wire them up.
+    (Severity: moderate. Program memory is not the constraint; this is the last
+    unmeasured resource on the DSP side.)
+
+ 2. ARM-SIDE RAM HEADROOM. Whether two more voice structures fit in RAM1/RAM2.
+    This is pure static analysis of material already available - the allocator
+    object at 0x600057F0, its +0x08 and +0x218 arrays, and the startup
+    copy/clear tables that reveal RAM extents. NOT YET RUN.
+    (Severity: high - if two extra voice structs do not fit, the idea is dead
+    regardless of DSP compute.)
+
+ 3. EXACT ISSUE WIDTH. Bounded to >=4. If it is 4, the margins above hold. If it
+    is 8, there is twice the headroom. Cannot be determined statically.
+
+ 4. OPCODE SEMANTICS. Needed to generate a third voice program and to address
+    its parameter block. The format is known; the meaning of the 64 opcodes is
+    not. Requires dataflow work correlating ARM parameter writes with DSP
+    program reads.
+
+ 5. GENERATING a third voice program. The relocation idiom is understood
+    (shifted window + A operand offset), but the extra stream data does not
+    exist in the image. This is the largest remaining piece of work.
+
+
+================================================================================
+13. BOTTOM LINE
+================================================================================
+
+ The 4-voice limit is a compiled-in constant, not a hardware limit.
+
+ - Program memory has room for two more voices (6,352 B free on core 0,
+   9,236 B on core 1; each voice needs ~3,550 B), and the D-05 proves the slot
+   stride is a layout choice, so the occupied 0x3F00/0x3800 slot is avoidable.
+ - Compute has room: at the minimum consistent 4-wide issue width, a 6-voice
+   JU-06A would run core 0 at 75.5% of its per-sample budget - the same 75.1%
+   the JP-08 already ships - and core 1 at 81.6%, about 9% above the heaviest
+   observed configuration.
+ - The obstacles that remain are engineering: generate a third voice program
+   per core, find its parameter space, and patch the ARM allocator (14 x
+   cmp #4, arrays at +0x08 and +0x218, plus any code assuming 4 voices).
+
+ Nothing found in the firmware, the two other Roland firmwares, the board
+ photographs or the public OEM documentation indicates the ESC2 cannot do 6.
+
+
+================================================================================
+14. WHERE THE ARTEFACTS ARE
+================================================================================
+
+ Working directory: <work folder>/bqupd_disasm/
+
+   REPORT.md              container format, the four CPU images, full listings
+   ISA.md                 ESC2 instruction-set recovery, with the proof
+   CROSS_FIRMWARE.md      JU-06A vs JP-08 vs D-05
+   VOICE_6_CHECK.md       the two cheap checks (allocator, program memory)
+   SOC.md                 SoC and board identification from the photographs
+   OEM_DSP_DOCS.md        Roland OEM documentation analysis
+   CYCLE_BUDGET.md        the decisive cycle calculation (section 9 above)
+   JU06A_ANALYSIS.txt     <- this file
+
+   out/Loader.asm            boot loader, 197 KB
+   out/SUBCPU.asm            sub-CPU firmware, 296 KB
+   out/Updater.asm           updater application, 3.3 MB
+   out/Appli.asm             synthesiser application, 11.6 MB
+   out/*.symbols.txt         label tables (3,843 labels)
+   out/*.strings.txt         strings with code cross-references (1,109)
+   out/DSP_programs.txt      ESC2 descriptor tables
+   out/dsp/                  60 extracted DSP program blobs (readable word dumps)
+   out/dsp_disasm/           60 ESC2 disassemblies in opNN A, B form, 31,069 words
+   out/*_<addr>.bin          decompressed ARM images
+   out/summary.json          machine-readable statistics
+
+   tools/       container.py core.py render.py build.py dspex.py dspdump.py
+                verify.py
+   isa/         gather.py width.py sim.py bits.py field.py validate.py
+                opcodes.py deltas.py patterns.py esc2dis.py emit.py proof.py
+                budget.py compare.py cores.py final.py xfw.py xfw2.py
+                d05tables.py d05map.py vocab.py regmap.py loopbound.py valloc.py
+                full.py ocr/ (Swift Vision-OCR tool used to read the board photos)
+   docs/        downloaded Roland public PDFs
+
+ Reproduce:  cd bqupd_disasm && ./.venv/bin/python tools/build.py all
+ Verify:     ./.venv/bin/python tools/verify.py
+
+================================================================================
+ END
+================================================================================
+
+
+================================================================================
+15. INDEPENDENT REVIEW NOTES  (Claude, 14 Nov 2026)
+================================================================================
+
+ Scope: sections 1-14 above were checked against the decoded images in
+ boutique_sys_102/decoded, JP08/decoded and D05/decoded. Sections 2-5 hold up
+ (container, LZSS, checksums, CPU images, STM32 sub-CPU, compiled-in 4-voice
+ limit, 0x7FF2 trailer) and the open questions in section 12 are fair.
+ Sections 9 and 13 do NOT hold up; the corrections below reverse their
+ conclusion. Ranked by severity.
+
+ 15.1 [CRITICAL] JP-08 core 0 is overcounted; the ">=4-wide" deduction fails
+   - Section 9 uses JP-08 core0 = 9,223 words. 3-wide capacity = 9,216.
+     The entire ">=4-wide" argument rests on a 7-word margin.
+   - The 9,223 includes the JP-08 program at DSP 0x0800 (+0x9BC; 2,522 B with
+     its 0x1E header). 0x0800 is a CORE 1 slot: the JP-08 core-1 init list
+     lays out 0x0400 and 0x0800 (cf. JU-06A core-1 slot 0x0700).
+   - Corrected JP-08 core0 = 9,223 - 1,261 = 7,962 words.
+     Heaviest shipped core is JP-08 core1 at ~8,727 words.
+   - By the section-9 method the minimum integer width becomes 3-wide
+     (JP-08 at 95%), not 4-wide.
+
+ 15.2 [CRITICAL] Each added voice is missing its oscillator program
+   - Programs F/G are the per-voice OSCILLATOR (DCO) programs, not effects
+     (the "effect programs" label in section 6 came from an early, since-
+     corrected note). JP-08 proves it: its upper slots hold 4 relocated
+     copies per core = 2 voices x 2 VCOs, with a dozen per-waveform variants
+     swapped in live. JU-06A holds 2 per core = 2 voices x 1 DCO.
+   - One extra JU-06A voice = voice block (~1,771-1,776 words)
+                            + DCO block 0xBDE + helper 0x22 (~1,536 words).
+   - Corrected 6-voice demand:
+                  section 9   corrected   vs heaviest   @3-wide  @4-wide
+                                          shipped 8,727 (9,216)  (12,288)
+       core 0       9,276     ~10,810       +24%          117%      88%
+       core 1      10,033     ~11,570       +33%          126%      94%
+   - Fit therefore depends entirely on an issue width that cannot be
+     determined statically, and in every case exceeds anything Roland ships
+     on this silicon.
+
+ 15.3 [CRITICAL] 147.456 MHz is unsourced
+   - Section 3 marks the DSP clock PROVEN, but no evidence is given, and
+     section 10 states the clock/PLL configuration could not be decoded.
+   - All absolute percentages in section 9 depend on it. The only result
+     independent of clock and width is the RELATIVE one: a 6-voice JU-06A
+     needs ~24-33% more DSP time than the heaviest shipped configuration.
+
+ 15.4 [MODERATE] Descriptor row format is off by one field
+   - Correct row = (DSP byte address, length in bytes, source pointer), not
+     (source, address, length). Proof: only this pairing makes each length
+     equal the gap between consecutive source blobs. The wrong pairing
+     attaches every pointer to its neighbour's segment.
+   - Section 7.7's "shifted window" pairs are artefacts of this:
+       0x600B9500 / 0x600B9504 are program F's ZERO-LENGTH entries.
+       Program B's real voice blobs are 0x600B1988 and 0x600B2768 -
+       separate, complete copies.
+   - So a third copy is not "missing data that must be generated"; it can be
+     derived from an existing copy by applying the same operand offsets.
+
+ 15.5 [MODERATE] Section 7.2 field layout is contradicted by voice copies
+   - JU-06A voice copies (0x1900 vs 0x2C00, core 0) differ by whole-word
+     deltas of 0xC8 (179 words), 0x40 (87) and 0x18 (7).
+   - Under opcode[15:10]:A[9:5]:B[4:0], deltas 0xC8 and 0x18 change field B,
+     which section 7.2 says "never moves" (186 of 274 differing words).
+   - A uniform +200 relocation implies at least bits 9..0 form ONE operand -
+     the alternative 7.2 rules out. The F/G pair alone is not sufficient.
+
+ 15.6 [MINOR]
+   - Free-space map (section 6):
+       core 0 "0000-1000 free" ignores the base program at 0x0000-0x029C.
+       core 1 omits the helper at 0x6000+0x22; top free block is
+       0x6022-0x7FF2 = 8,144 B (not 0x5BDE, 9,236 B).
+       A full extra voice needs ~6.6 KB (voice + DCO), not ~3.5 KB; core 0's
+       largest free block (6,352 B) cannot hold both pieces contiguously.
+   - Section 7.5 vs section 9: with "no branches" the DSP either executes the
+     empty gaps (then workload = all 32 KB for every product and the
+     per-product comparison is meaningless) or skips them by an unidentified
+     mechanism. Counting only occupied words assumes the latter unproven.
+   - D-05 slots 0x0500, 0x0D00, ... (0x800 stride) are its swappable core-1
+     effect slots, not voice banks. "Stride is a layout choice" may still be
+     true (JU-06A vs JP-08 front-ends show placement flexibility), but this
+     is not the evidence for it. D-05 voices come from a single ~6 KB engine
+     and give no evidence of per-core capacity above ~17 KB.
+   - "R8A02021BG" has no stated source.
+   - Section 9 table: "JU-08" should read "JP-08".
+   - Section 13 "nothing indicates the ESC2 cannot do 6" is absence of
+     evidence; the corrected numbers point the other way.
+
+ 15.7 REVISED BOTTOM LINE
+   - PROVEN: the 4-voice limit is a compiled-in constant on the ARM side.
+   - MEASURED: per voice the JU-06A needs ~6.6 KB of DSP program (voice +
+     DCO); JP-08 needs ~7.0 KB. The two products load their cores to within
+     ~4-5% of each other, using an identical 2-voice-slot + 4-oscillator-slot
+     layout per core.
+   - INFERRED: a 6-voice JU-06A would need ~24-33% more DSP time per core
+     than anything shipped on the ESC2. Whether that fits depends on the
+     unknown issue width / clock; at the minimum width consistent with the
+     JP-08 (3-wide) it does not fit.
+   - VERDICT: 6 voices is NOT shown to be feasible. It is an open question at
+     best and, on the available evidence, unlikely without a lighter voice
+     model. Sections 1 and 13 should be revised accordingly.
+
+ Supporting files: boutique_sys_102/decoded/NOTES.md (full working notes),
+ decoded images in boutique_sys_102/decoded, JP08/decoded, D05/decoded.
+
+================================================================================
+ END OF REVIEW NOTES
+================================================================================
+
+================================================================================
+16. ADDENDUM: INSTRUCTION COUNTS  (Claude, 19 Nov 2026)
+================================================================================
+
+ Source: github.com/enorrmann/roland-plugout-reveng - reverse engineering of
+ Roland's BMC DSP (SYSTEM-8 / SYSTEM-1) with on-device measurements, including
+ a port of the first-generation Boutique voice from BQ_UPD.BIN 1.21, which is
+ byte-identical to JP08/BQ_UPD.BIN here (Appli SHA-256 282b69e4...).
+
+ 16.1 Execution model  [measured on BMC; same ISA family as the Boutique]
+   - Each program runs once per sample and returns to a scheduler
+     ("0b02 00f8"); "ff70"/"ff71" are no-op markers.
+   - Time = instructions executed, one cycle each. Empty program memory
+     costs nothing. This settles section 12's open model question and the
+     ambiguity noted in 15.6.
+   - Instructions are VARIABLE length: 1-31 halfwords, length = w[0] & 0x1F.
+     Halfwords are read upper half of each little-endian 32-bit word first.
+     So section 7.1 ("fixed 16-bit") and section 9 assumption (1)
+     ("1 word = 1 instruction") are wrong. Example: JP-08 voice = 3,598 B
+     but 339 instructions (~10.6 B per instruction).
+   - Descriptor row = (address, bytes, pointer), as in 15.4.
+   - First-generation Boutique sample rate is 44.1 kHz (oscillator phase
+     step 440/88200, oscillators 4x oversampled), not 48 kHz (section 3).
+
+ 16.2 Measured budgets (other Roland chips; the ESC2's is NOT measured)
+   - SYSTEM-8 BMC: ~925-945 instructions/sample at 96 kHz (~90 MHz).
+   - SYSTEM-1 BMC slave: 703 ran, 826 hung, at 96 kHz.
+
+ 16.3 Instruction counts  [counted; rule reproduces the repo's JP-08
+      figures exactly, and every JU-06A program tiles exactly]
+   JP-08 : pre 59/54, voice 339/340, post 56, effect 217,
+           oscillators 123-152 each (JU-06 DCO variant 264+6)
+   JU-06A: engine 1 voice 332/333, DCO 266+6
+           engine 2 voice 287/290, DCO 257
+           core0 pre 58/57 + post 56/55; core1 pre 55/9 + effect 231
+
+   per core, worst case               core 0    core 1
+   ------------------------------------------------------
+   JP-08 (heaviest shipped)            1,401     1,559
+   JU-06A engine 1, 2 voices/core      1,322     1,496
+   JU-06A engine 2, 2 voices/core      1,200     1,334
+   JU-06A engine 1, 3 voices/core      1,926     2,101   (+35% vs JP-08)
+   JU-06A engine 2, 3 voices/core      1,744     1,881   (+21% vs JP-08)
+
+ 16.4 What it means
+   - The byte-based comparison in 15.x survives: JP-08 is ~4% heavier than
+     the JU-06A; 6 voices need ~21-35% more than anything shipped.
+   - If the ESC2 matched the SYSTEM-8 (~90 MHz): ~2,040 instructions per
+     sample at 44.1 kHz -> engine 2 fits 6 voices (1,881); engine 1 is ~3%
+     over (2,101). If nearer the SYSTEM-1: no room.
+   - The question now reduces to ONE number, the ESC2 per-sample budget.
+     It can only be measured by running own DSP code on the unit, i.e.
+     flashing modified firmware (risk of bricking).
+   - A lighter DCO (2x instead of 4x oversampling saved ~130 instructions
+     per voice in the repo's JP-08 port) would add margin, at the cost of
+     Roland's exact sound.
+   - Verdict revised from 15.7: not shown feasible, but no longer clearly
+     ruled out; it hinges on the unmeasured ESC2 budget.
+
+ Working notes: boutique_sys_102/decoded/NOTES.md
+
+================================================================================
+ END OF ADDENDUM
+================================================================================
+
+================================================================================
+17. MEASURED RESULT: ESC2 DSP BUDGET ON THE UNIT  (Claude, 26 Nov 2026)
+================================================================================
+
+ Method: rebuilt firmware (byte-identical toolchain, section 15/16 notes) with
+ N one-word no-ops (0001) added before the end of the JUNO-60-engine core-1
+ voice-B program. Loader, Updater, sub-CPU and update range untouched.
+ Tested on the user's JU-06A, JUNO-60 mode.
+
+   core-1 load (instr/sample)   result
+   ---------------------------------------------------------------------
+   1,435                        works; JUNO-106 mode voices 3-4 silent
+                                (by design) -> JUNO-60 = model 0 confirmed
+   1,435, program size 4,096 B  works -> size is not a factor (control)
+   1,559  (= JP-08 worst case)  works
+   1,583                        runs, some voices silent (work cut off)
+   1,605 / 1,651 / 1,881        unit freezes (UI dead); recovered via
+                                update mode each time
+
+ RESULT: full-quality budget per DSP core = between 1,559 and ~1,583
+ instructions per sample (~1,570). The JP-08 runs at ~99% of it.
+
+ 6 VOICES: a third voice per core needs +547 (JUNO-60 engine) or +605
+ (JUNO-106 engine). Available headroom: ~236 (JUNO-60, 1,334 used) and ~74
+ (JUNO-106, 1,496 used). NOT POSSIBLE with Roland's voice code. It would need
+ a voice ~57% cheaper (JUNO-60) or ~88% cheaper (JUNO-106): only conceivable
+ for JUNO-60 with a heavily reworked voice (e.g. 2x oscillator oversampling,
+ envelopes on the ARM) plus an ARM allocator rewrite, and no longer Roland's
+ exact sound.
+
+ This supersedes sections 1, 9, 13, 15.7 and 16.4: the 4-voice limit is a
+ real DSP time budget, measured.
+
+ Unit restored to Roland's JU-06A System Program 1.02.
+
+================================================================================
+ END
+================================================================================

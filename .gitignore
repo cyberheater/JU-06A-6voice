@@ -1,0 +1,12 @@
+# Anything derived from Roland's firmware stays local
+work/
+out/
+*.BIN
+*.bin
+*.hex
+*.elf
+vc_progs.h
+vb_probe.h
+params.txt
+__pycache__/
+arm/build/

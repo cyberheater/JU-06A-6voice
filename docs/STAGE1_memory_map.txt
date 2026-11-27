@@ -1,0 +1,20 @@
+6-VOICE JU-06A (JUNO-60 mode) - STAGE 1: memory map   (26 Nov 2026)
+Tools: github.com/enorrmann/roland-plugout-reveng (commit c92de85): dsplift.py --bq2
+Programs: progs/c0_*.hex, c1_*.hex (16-bit words, execution order), from extract60.py; lifted C: lift_c0.c, lift_c1.c
+
+MEASURED BUDGET: ~1,570 instructions/sample/core (1,559 works, 1,583 drops voices, >=1,605 freezes).
+TARGET: core1 = 240 fixed + 3 x (voice 290 + DCO d) <= ~1,570  ->  d <= ~150 (Roland's DCO: 257).
+
+Core 1 (JUNO-60):                 bank0            bank5             bank6       bank1
+  pre  (0x0300)                   007c-007f        a101 a103 a108-9  -
+  fx   (0x0700, chorus/delay)     00ae-00f4        a060 a10d-a110    c021-c02d   (bank2 4000-4009 delay, e013)
+  vA   (0x1200)                   00fe-0171        a080-a089 a08c a105 a10b      c031-c054   2013
+  vB   (0x2500)                   01c6-0239        a0a0-a0a9 a0ac a107 a10c      c071-c094   202b
+  dcoA (0x3800)                   011c-0123 028e-02c5                  c0b1        2012
+  dcoB (0x5000)                   01e4-01eb 0356-038d                  c0b2        202a
+  -> copies step +0xC8 (bank0), +0x20 (bank5), +0x40 (bank6), +0x18 (bank1); "next" step collides
+     (vC bank0 028e = dcoA; bank6 c0b1 = dcoA param). Free: bank0 038e-07ff (and 0172-01c5, 023a-028d, 02c6-0355).
+Core 0 (JUNO-60): bank0 used 0018-02ed (free 02ee-07ff); voices a080/a0c0 (bank5), c038/c078 (bank6);
+  dco params c0b8/c0b9; post (0x1400, mixer) reads a10b-a112 (voice outputs) -> must be extended for voices 5-6.
+CONCLUSION: memory is not a blocker; third voice + DCO per core must be relocated to chosen free addresses.
+NEXT (stage 2): cost breakdown of the 257-instruction DCO; 2x oversampling + shorter decimation FIR (repo method).

@@ -1,0 +1,33 @@
+6-VOICE JU-06A - STAGE 2: where the JUNO-60 DCO's 257 instructions go   (26 Nov 2026)
+Listing: dcoA_listing.txt (core-1 DCO A, from dsplift --bq2 / asm/disasm.py of the repo)
+Structure matches the repo's description of Roland oscillators (docs/vol3.../roland_oscillators.md):
+
+  instr   0-25   26   once per sample: pitch -> increment (e^x polynomial), limit, 1/increment (recipseed+3 newton)
+  instr  26-228 204   4 SUB-SAMPLES x 51 (blocks start at 26, 77, 128, 179; ph_wrap at 27/78/129/180):
+                       phase, saw ramp + sin smoothing, pulse (incl. its own recipseed+3 newton = 4) + smoothing,
+                       sub-oscillator + smoothing, mix
+  instr 229-245   17   decimation FIR: 32 taps, symmetric, folded into 16 mac_p1p2 pairs
+  instr 246-256   11   DC / one-pole output stage, store to bank 1 (2012), end marker, return
+  total          257
+
+2x OVERSAMPLING (repo method, as its JP-08 port): 26 + 2x51 + ~6 (short half-band FIR) + 11  = ~145
+  + hoist the pulse reciprocal to once per sample: -4                                      = ~141
+  Sub-sample rate drops from 176.4 kHz to 88.2 kHz: more aliasing / slightly softer top end -> must be
+  measured offline (lifted C of Roland's DCO vs ours) before anything goes on the unit.
+
+BUDGET (measured: 1,559 known good, 1,583 drops voices):
+  6 voices, core 1 = 240 + 3 x (290 + 141) = 1,533   (98% of 1,559 known-good) - feasible, little margin
+  6 voices, core 0 = 112 + 3 x (287 + 141) = 1,396   (90%)
+  5 voices (3 on core 0 with 2x DCO, 2 on core 1 unchanged): core 0 1,396 / core 1 1,334 - comfortable
+
+RESULT (26 Nov 2026): 2x DCO BUILT AND PROVEN ON THE UNIT
+  make_dco2x.py: Roland's DCO edited as assembler text (repo asm/disasm.py <-> asm.py, exact round trip):
+    increment x2, ramp constants x2, blocks 1-2 kept, 16-tap LS decimation FIR (8 pairs, fir2x_L16.npy).
+    147 instructions (Roland 257). All four JUNO-60 DCO copies built (c0 3f00/5700, c1 3800/5000).
+  Offline (dsplift C, harness.c + compare.py): saw/square/pulse pitch identical, level within 0.3 dB, alias same or
+    lower, harmonics within ~1.5 dB below 15 kHz from 1.7 kHz up. Sub-oscillator not simulable (simulator is wrong
+    for Roland's original too).
+  No ARM patch table touches the DCO programs (patch tables: JUNO-106 voices, fx, init only).
+  Hardware: rebuild/dco2x_4voice/BQ_UPD.BIN (MD5 e9223882fee463359227ba8132c8cf6e): JUNO-60 mode with 2x DCO,
+    4 voices -> user: "Sounds fine" (incl. sub-oscillator), JUNO-106 mode untouched.
+  New JUNO-60 core-1 load with 4 voices: 1,334 - 2 x 110 = ~1,114; 6 voices: ~1,551 (budget: 1,559 proven good).
